@@ -1,0 +1,120 @@
+# Builds the official, fully-unlocked "Sideload" configuration of Lume
+# (github.com/bilipp/Lume, AGPL-3.0) for Apple TV, as an unsigned .ipa
+# that you then sign and install with Signulous.
+#
+# Put this file in your repo at:  .github/workflows/build-lume-tvos.yml
+# Run it from:  Actions tab > "Build Lume for Apple TV" > Run workflow
+
+name: Build Lume for Apple TV
+
+on:
+  workflow_dispatch:
+    inputs:
+      lume_ref:
+        description: "Lume branch or tag to build (main = newest)"
+        required: true
+        default: "main"
+      strip_top_shelf:
+        description: "Remove the Top Shelf extension (only if Signulous fails to install)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write   # lets the workflow publish the .ipa as a GitHub Release
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 120
+
+    steps:
+      - name: Show Xcode version
+        run: |
+          xcodebuild -version
+          xcrun --sdk appletvos --show-sdk-version
+
+      - name: Get Lume and its sibling packages
+        run: |
+          mkdir -p "$RUNNER_TEMP/w" && cd "$RUNNER_TEMP/w"
+          git clone --depth 1 --branch "${{ inputs.lume_ref }}" https://github.com/bilipp/Lume.git Lume
+          # Lume references these as local packages at ../<name>
+          git clone --depth 1 https://github.com/bilipp/LumeEngine.git LumeEngine
+          git clone --depth 1 https://github.com/bilipp/LumeRecorder.git LumeRecorder
+          git clone --depth 1 https://github.com/bilipp/LumeCloud.git LumeCloud
+          echo "LUME_DIR=$RUNNER_TEMP/w/Lume" >> "$GITHUB_ENV"
+          cd Lume && echo "LUME_COMMIT=$(git rev-parse --short HEAD)" >> "$GITHUB_ENV"
+
+      - name: Write optional API keys (.env)
+        env:
+          TMDB_ACCESS_TOKEN: ${{ secrets.TMDB_ACCESS_TOKEN }}
+          MDBLIST_API_KEY: ${{ secrets.MDBLIST_API_KEY }}
+          OPENSUBTITLES_API_KEY: ${{ secrets.OPENSUBTITLES_API_KEY }}
+          INTRO_DB_API_KEY: ${{ secrets.INTRO_DB_API_KEY }}
+          TRAKT_CLIENT_ID: ${{ secrets.TRAKT_CLIENT_ID }}
+          TRAKT_CLIENT_SECRET: ${{ secrets.TRAKT_CLIENT_SECRET }}
+          SIMKL_CLIENT_ID: ${{ secrets.SIMKL_CLIENT_ID }}
+          MDBLIST_CLIENT_ID: ${{ secrets.MDBLIST_CLIENT_ID }}
+        run: |
+          cd "$LUME_DIR"
+          : > .env
+          for k in TMDB_ACCESS_TOKEN MDBLIST_API_KEY OPENSUBTITLES_API_KEY INTRO_DB_API_KEY \
+                   TRAKT_CLIENT_ID TRAKT_CLIENT_SECRET SIMKL_CLIENT_ID MDBLIST_CLIENT_ID; do
+            v="${!k}"
+            if [ -n "$v" ]; then echo "$k=$v" >> .env; echo "set: $k"; else echo "not set: $k"; fi
+          done
+
+      - name: Resolve Swift packages
+        run: |
+          cd "$LUME_DIR"
+          xcodebuild -resolvePackageDependencies \
+            -project Lume.xcodeproj -scheme Lume \
+            -skipPackagePluginValidation -skipMacroValidation
+
+      - name: Build (Sideload configuration, unsigned, Apple TV)
+        run: |
+          cd "$LUME_DIR"
+          set -o pipefail
+          xcodebuild archive \
+            -project Lume.xcodeproj \
+            -scheme Lume \
+            -configuration Sideload \
+            -destination 'generic/platform=tvOS' \
+            -archivePath "$RUNNER_TEMP/Lume-tvOS.xcarchive" \
+            -skipPackagePluginValidation -skipMacroValidation \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" CODE_SIGN_ENTITLEMENTS="" DEVELOPMENT_TEAM="" \
+            | tee "$RUNNER_TEMP/build.log" | grep -E "error:|warning: .env|Injected|ARCHIVE" || true
+          test -d "$RUNNER_TEMP/Lume-tvOS.xcarchive/Products/Applications/Lume.app" \
+            || { echo "::error::Build failed - see build-log artifact"; tail -80 "$RUNNER_TEMP/build.log"; exit 1; }
+
+      - name: Package .ipa
+        run: |
+          cd "$RUNNER_TEMP"
+          rm -rf Payload && mkdir Payload
+          cp -R Lume-tvOS.xcarchive/Products/Applications/Lume.app Payload/
+          if [ "${{ inputs.strip_top_shelf }}" = "true" ]; then
+            rm -rf Payload/Lume.app/PlugIns
+            echo "Top Shelf extension removed"
+          fi
+          VERSION=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" Payload/Lume.app/Info.plist)
+          echo "LUME_VERSION=$VERSION" >> "$GITHUB_ENV"
+          zip -qry "Lume-tvOS-$VERSION-unlocked.ipa" Payload
+          ls -lh *.ipa
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: ${{ runner.temp }}/build.log
+          if-no-files-found: ignore
+
+      - name: Publish as a GitHub Release (easy download on iPhone)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="lume-${LUME_VERSION}-${LUME_COMMIT}-${GITHUB_RUN_NUMBER}"
+          gh release create "$TAG" "$RUNNER_TEMP"/Lume-tvOS-*.ipa \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "Lume ${LUME_VERSION} for Apple TV (unlocked sideload build)" \
+            --notes "Built from bilipp/Lume @ ${LUME_COMMIT} (ref: ${{ inputs.lume_ref }}). Unsigned - sign and install with Signulous."
