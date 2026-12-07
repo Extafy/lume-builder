@@ -150,6 +150,40 @@ jobs:
               print("No matching legacy benchmark code. Building the resolved source.")
           PYTHON
 
+      - name: Work around the Swift optimizer crash in the Lume app
+        run: |
+          cd "$LUME_DIR"
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+
+          # Select only the app's Sideload configuration in the temporary checkout.
+          project = Path("Lume.xcodeproj/project.pbxproj")
+          source = project.read_text()
+          blocks = re.finditer(
+              r"(?ms)^\t\t[0-9A-F]+ /\* Sideload \*/ = \{\n.*?^\t\t\};",
+              source,
+          )
+          matches = [b for b in blocks if "INFOPLIST_FILE = Lume/Info.plist;" in b.group()]
+          if len(matches) != 1:
+              raise SystemExit("Could not identify the unique Lume app Sideload configuration")
+          block = matches[0]
+          setting = '"SWIFT_OPTIMIZATION_LEVEL[sdk=appletvos*]"'
+          body = block.group()
+          line = f'\t\t\t\t{setting} = "-Onone";'
+          if setting in body:
+              body, count = re.subn(r"(?m)^\s*" + re.escape(setting) + r" = [^;]+;", line, body)
+              if count != 1:
+                  raise SystemExit("Unexpected tvOS Swift optimization setting")
+          else:
+              anchor = "\t\t\tbuildSettings = {\n"
+              if body.count(anchor) != 1:
+                  raise SystemExit("Lume app build settings have changed")
+              body = body.replace(anchor, anchor + line + "\n", 1)
+          project.write_text(source[:block.start()] + body + source[block.end():])
+          print("Lume app Sideload on Apple TV: Swift optimization level -Onone")
+          PY
+
       - name: Build (Sideload configuration, unsigned, Apple TV)
         run: |
           cd "$LUME_DIR"
