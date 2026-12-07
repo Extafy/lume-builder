@@ -68,7 +68,50 @@ jobs:
           cd "$LUME_DIR"
           xcodebuild -resolvePackageDependencies \
             -project Lume.xcodeproj -scheme Lume \
+            -clonedSourcePackagesDirPath "$RUNNER_TEMP/spm" \
             -skipPackagePluginValidation -skipMacroValidation
+
+      - name: Patch AetherEngine (expression too complex for CI Macs)
+        run: |
+          F="$RUNNER_TEMP/spm/checkouts/AetherEngine/Sources/AetherEngine/Diagnostics/PerFrameBenchmark.swift"
+          if [ ! -f "$F" ]; then echo "AetherEngine file not found, skipping"; exit 0; fi
+          chmod u+w "$F"
+          cat > "$RUNNER_TEMP/patch_aether.py" <<'PY'
+          import sys, pathlib
+          path = pathlib.Path(sys.argv[1])
+          src = path.read_text()
+          marker = "        rbsp.removeAll()\n        let nals: [[UInt8]]"
+          if marker not in src:
+              print("AetherEngine patch: pattern not found, skipping")
+              sys.exit(0)
+          start = src.index(marker) + len("        rbsp.removeAll()\n")
+          end = src.index("    private static func deviceName()", start)
+          body_end = src.rindex("    }\n", start, end)
+          new_body = (
+              "        var nals: [[UInt8]] = [[35 << 1, 1, 0x50], sei]\n"
+              "        for i in 0 ..< 4 {\n"
+              "            var nal: [UInt8] = [19 << 1, 1]\n"
+              "            for j in 0 ..< sliceBytes / 4 {\n"
+              "                let value: UInt8 = UInt8(truncatingIfNeeded: j &* 7 &+ i)\n"
+              "                nal.append((0x11 &+ value) | 1)\n"
+              "            }\n"
+              "            nals.append(nal)\n"
+              "        }\n"
+              "        var out: [UInt8] = []\n"
+              "        for nal in nals {\n"
+              "            let n: Int = nal.count\n"
+              "            out.append(UInt8(truncatingIfNeeded: n >> 24))\n"
+              "            out.append(UInt8(truncatingIfNeeded: n >> 16))\n"
+              "            out.append(UInt8(truncatingIfNeeded: n >> 8))\n"
+              "            out.append(UInt8(truncatingIfNeeded: n))\n"
+              "            out.append(contentsOf: nal)\n"
+              "        }\n"
+              "        return out\n"
+          )
+          path.write_text(src[:start] + new_body + src[body_end:])
+          print("AetherEngine patch: applied")
+          PY
+          python3 "$RUNNER_TEMP/patch_aether.py" "$F"
 
       - name: Build (Sideload configuration, unsigned, Apple TV)
         run: |
@@ -80,6 +123,8 @@ jobs:
             -configuration Sideload \
             -destination 'generic/platform=tvOS' \
             -archivePath "$RUNNER_TEMP/Lume-tvOS.xcarchive" \
+            -clonedSourcePackagesDirPath "$RUNNER_TEMP/spm" \
+            -disableAutomaticPackageResolution \
             -skipPackagePluginValidation -skipMacroValidation \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" CODE_SIGN_ENTITLEMENTS="" DEVELOPMENT_TEAM="" \
